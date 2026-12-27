@@ -1,0 +1,551 @@
+name: Build GridCraft Native Engine for NoteL (API 24 Verification)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gridcraft_repo:
+        description: "Upstream GridCraft Android repository (HTTPS GitHub URL)"
+        required: true
+        default: "https://github.com/bearcraft-studios/gridcraft-android.git"
+        type: string
+      gridcraft_commit:
+        description: "Pinned GridCraft commit SHA (40-char hex)"
+        required: true
+        default: "72d5bfc0729d0966e9bd966c2eabaa0312eea3ff"
+        type: string
+      android_api_level:
+        description: "Target NDK platform API level to test/build (NoteL minSdk = 24)"
+        required: true
+        default: "24"
+        type: string
+      abis:
+        description: "Comma-separated Android ABIs (allowed: arm64-v8a,armeabi-v7a,x86_64)"
+        required: true
+        default: "arm64-v8a,armeabi-v7a,x86_64"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NDK_VERSION: "29.0.14206865"
+  CARGO_NDK_VERSION: "4.1.2"
+  JNA_VERSION: "5.19.1"
+  JNA_AAR_SHA256: "b57125cb7d16253f0d65a80f7d3a4c3664effa711b8bdbb7f87fb572ce1624ed"
+
+jobs:
+  build-native-engine:
+    name: Build & Verify GridCraft Native
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          INPUT_REPO: ${{ inputs.gridcraft_repo }}
+          INPUT_COMMIT: ${{ inputs.gridcraft_commit }}
+          INPUT_API: ${{ inputs.android_api_level }}
+          INPUT_ABIS: ${{ inputs.abis }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          repo = os.environ["INPUT_REPO"].strip()
+          commit = os.environ["INPUT_COMMIT"].strip().lower()
+          api_raw = os.environ["INPUT_API"].strip()
+          abis_raw = os.environ["INPUT_ABIS"].strip()
+
+          if not re.fullmatch(r"https://github\.com/bearcraft-studios/gridcraft-android(\.git)?", repo):
+              print(f"::error::Unsupported repository URL '{repo}'. Only https://github.com/bearcraft-studios/gridcraft-android.git is allowed.", file=sys.stderr)
+              sys.exit(1)
+
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              print(f"::error::Invalid commit SHA '{commit}'. Must be 40 lowercase hex chars.", file=sys.stderr)
+              sys.exit(1)
+
+          if not re.fullmatch(r"[0-9]{2}", api_raw):
+              print(f"::error::Invalid android_api_level '{api_raw}'. Must be a 2-digit integer.", file=sys.stderr)
+              sys.exit(1)
+
+          api_int = int(api_raw)
+          if api_int != 24:
+              print("::error::This workflow is specifically configured for Android API 24.", file=sys.stderr)
+              sys.exit(1)
+
+          allowed_abis = {"arm64-v8a", "armeabi-v7a", "x86_64"}
+          parsed_abis = []
+          for part in abis_raw.split(","):
+              a = part.strip()
+              if not a:
+                  continue
+              if a not in allowed_abis:
+                  print(f"::error::Unsupported ABI '{a}'. Allowed: {sorted(allowed_abis)}", file=sys.stderr)
+                  sys.exit(1)
+              if a not in parsed_abis:
+                  parsed_abis.append(a)
+
+          if not parsed_abis:
+              print("::error::At least one valid ABI must be specified.", file=sys.stderr)
+              sys.exit(1)
+
+          clean_abis = ",".join(parsed_abis)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"repo={repo}\n")
+              out.write(f"commit={commit}\n")
+              out.write(f"api_level={api_int}\n")
+              out.write(f"abis={clean_abis}\n")
+
+          print(f"Validated inputs -> repo={repo}, commit={commit}, api_level={api_int}, abis={clean_abis}")
+          PY
+
+      - name: Checkout GridCraft at pinned commit
+        env:
+          GRIDCRAFT_REPO: ${{ steps.validate.outputs.repo }}
+          GRIDCRAFT_COMMIT: ${{ steps.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          rm -rf "$GITHUB_WORKSPACE/upstream-gridcraft"
+          git init "$GITHUB_WORKSPACE/upstream-gridcraft"
+          cd "$GITHUB_WORKSPACE/upstream-gridcraft"
+          git remote add origin -- "$GRIDCRAFT_REPO"
+          git fetch --depth 1 origin -- "$GRIDCRAFT_COMMIT"
+          git checkout --detach FETCH_HEAD
+          RESOLVED_SHA="$(git rev-parse HEAD)"
+          echo "Resolved commit: $RESOLVED_SHA"
+          if [ "$RESOLVED_SHA" != "$GRIDCRAFT_COMMIT" ]; then
+            echo "::error::Commit mismatch: expected $GRIDCRAFT_COMMIT, got $RESOLVED_SHA"
+            exit 1
+          fi
+
+      - name: Setup Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/upstream-gridcraft"
+          rustup toolchain install
+          rustup show
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            upstream-gridcraft/target/
+          key: ${{ runner.os }}-gridcraft-${{ steps.validate.outputs.commit }}-api${{ steps.validate.outputs.api_level }}-${{ steps.validate.outputs.abis }}
+          restore-keys: |
+            ${{ runner.os }}-gridcraft-${{ steps.validate.outputs.commit }}-
+
+      - name: Install cargo-ndk and Android NDK
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-ndk >/dev/null 2>&1 || ! cargo-ndk --version | grep -q "$CARGO_NDK_VERSION"; then
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked --force
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set."
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          (yes || true) | "$SDKMANAGER" "ndk;${NDK_VERSION}" >/dev/null
+
+          NDK_PATH="$SDK_ROOT/ndk/${NDK_VERSION}"
+          if [ ! -d "$NDK_PATH" ]; then
+            echo "::error::Expected NDK directory not found at $NDK_PATH"
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Build libgridcraft_android.so (Release)
+        env:
+          TARGET_API: ${{ steps.validate.outputs.api_level }}
+          TARGET_ABIS: ${{ steps.validate.outputs.abis }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          mkdir -p "$BUNDLE_DIR/jniLibs"
+
+          IFS=',' read -ra ABI_LIST <<< "$TARGET_ABIS"
+          ABI_ARGS=()
+          for abi in "${ABI_LIST[@]}"; do
+            [ -n "$abi" ] && ABI_ARGS+=(-t "$abi")
+          done
+
+          cd "$GITHUB_WORKSPACE/upstream-gridcraft"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(pwd)=/gridcraft"$'\x1f'"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+
+          cargo ndk "${ABI_ARGS[@]}" --platform "$TARGET_API" \
+            -o "$BUNDLE_DIR/jniLibs" build --release --locked -p gridcraft-android --lib
+
+          find "$BUNDLE_DIR/jniLibs" -type f ! -name 'libgridcraft_android.so' -delete
+
+          for abi in "${ABI_LIST[@]}"; do
+            so="$BUNDLE_DIR/jniLibs/$abi/libgridcraft_android.so"
+            if [ ! -s "$so" ]; then
+              echo "::error::Missing or empty output library: $so"
+              exit 1
+            fi
+          done
+
+      - name: Inspect ELF metadata and API compatibility (static binary check)
+        env:
+          TARGET_API: ${{ steps.validate.outputs.api_level }}
+          GRIDCRAFT_COMMIT: ${{ steps.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name 'llvm-readelf' -type f | head -n 1)"
+
+          if [ -z "$READELF" ]; then
+            echo "::error::llvm-readelf not found inside $ANDROID_NDK_HOME"
+            exit 1
+          fi
+
+          OUT_REPORT="$BUNDLE_DIR/api${TARGET_API}-compatibility-report.md"
+          {
+            echo "# GridCraft Android API ${TARGET_API} Static Binary Verification Report"
+            echo ""
+            echo "- Upstream Commit: \`${GRIDCRAFT_COMMIT}\`"
+            echo "- NDK Version: \`${NDK_VERSION}\`"
+            echo "- Cargo-NDK Platform Flag: \`--platform ${TARGET_API}\`"
+            echo ""
+            echo "> Catatan: Laporan ini hanya membuktikan hasil kompilasi, linking terhadap sysroot NDK API ${TARGET_API}, metadata ELF, \`DT_NEEDED\`, dan tabel simbol dinamis \`UND\`. Pembuktian muat runtime JNI/JNA dan kemungkinan pemanggilan dinamis \`dlopen\`/\`dlsym\` pada perangkat/emulator Android API ${TARGET_API} tetap harus diuji secara terpisah."
+            echo ""
+          } > "$OUT_REPORT"
+
+          FAILED=0
+          for so in "$BUNDLE_DIR"/jniLibs/*/libgridcraft_android.so; do
+            abi="$(basename "$(dirname "$so")")"
+            size_bytes="$(stat -c%s "$so")"
+            UND_SYMS="$("$READELF" --dyn-syms -W "$so" | awk '{for(i=1;i<=NF;i++) if($i=="UND") {print $0; break}}' || true)"
+
+            {
+              echo "## ABI: \`$abi\` (${size_bytes} bytes)"
+              echo "### ELF Header & Android API Note"
+              echo '```text'
+              "$READELF" -h "$so" | grep -E 'Class:|Machine:|Type:' || true
+              "$READELF" --notes "$so" || true
+              echo '```'
+              echo "### DT_NEEDED Shared Libraries"
+              echo '```text'
+              "$READELF" -d "$so" | grep 'NEEDED' || true
+              echo '```'
+              echo "### Undefined Dynamic Symbols (UND)"
+              echo '```text'
+              printf '%s\n' "$UND_SYMS"
+              echo '```'
+            } >> "$OUT_REPORT"
+
+            NEWER_SYMS="$(printf '%s\n' "$UND_SYMS" | grep -E '@LIBC_' | grep -vE '@LIBC_N([[:space:]]|$)' || true)"
+
+            if [ -n "$NEWER_SYMS" ]; then
+              {
+                echo "**FAIL (Static Symbol Check):** Ditemukan tag simbol Bionic di atas API 24 (\`@LIBC_*\` selain \`@LIBC_N\`):"
+                echo '```text'
+                echo "$NEWER_SYMS"
+                echo '```'
+              } >> "$OUT_REPORT"
+              FAILED=1
+            else
+              echo "**STATIC LINK CHECK OK:** Kompilasi dan linking NDK \`--platform ${TARGET_API}\` selesai tanpa simbol Bionic \`@LIBC_*\` di atas \`@LIBC_N\`. (Uji muat runtime di Android API ${TARGET_API} belum dilakukan oleh workflow ini.)" >> "$OUT_REPORT"
+            fi
+
+            echo "" >> "$OUT_REPORT"
+          done
+
+          cat "$OUT_REPORT"
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Static ELF verification detected symbols requiring API > 24."
+            exit 1
+          fi
+
+      - name: Generate UniFFI Kotlin bindings
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          FIRST_SO="$(find "$BUNDLE_DIR/jniLibs" -name 'libgridcraft_android.so' | sort | head -n 1)"
+          mkdir -p "$BUNDLE_DIR/kotlin-bindings"
+
+          cd "$GITHUB_WORKSPACE/upstream-gridcraft"
+          cargo run --locked -p gridcraft-android-bindgen -- \
+            generate "$FIRST_SO" --language kotlin --out-dir "$BUNDLE_DIR/kotlin-bindings" --no-format
+
+          KT_COUNT="$(find "$BUNDLE_DIR/kotlin-bindings" -type f -name '*.kt' | wc -l)"
+          if [ "$KT_COUNT" -eq 0 ]; then
+            echo "::error::UniFFI bindgen produced no .kt files."
+            exit 1
+          fi
+
+          echo "Generated $KT_COUNT Kotlin binding file(s):"
+          find "$BUNDLE_DIR/kotlin-bindings" -type f -name '*.kt' -exec ls -lh {} +
+
+      - name: Fetch and verify JNA AAR & Document Fonts + Licenses
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          UPSTREAM_DIR="$GITHUB_WORKSPACE/upstream-gridcraft"
+          mkdir -p "$BUNDLE_DIR/jna" "$BUNDLE_DIR/assets/docfonts" "$BUNDLE_DIR/licences"
+
+          curl -fsSL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.aar" -o "$BUNDLE_DIR/jna/jna-${JNA_VERSION}.aar"
+          curl -fsSL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.pom" -o "$BUNDLE_DIR/jna/jna-${JNA_VERSION}.pom"
+          echo "${JNA_AAR_SHA256}  ${BUNDLE_DIR}/jna/jna-${JNA_VERSION}.aar" | sha256sum -c -
+
+          GF="https://cdn.jsdelivr.net/gh/google/fonts@47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl"
+          fetch_checked() {
+            local url="$1" dest="$2" expected="$3"
+            curl -fsSL "$url" -o "$dest"
+            echo "$expected  $dest" | sha256sum -c -
+          }
+
+          fetch_checked "$GF/carlito/Carlito-Regular.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Regular.ttf" f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595
+          fetch_checked "$GF/carlito/Carlito-Bold.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Bold.ttf" bb5d20f79b82599ec72983597437373a80f2d2085fa91fc144fd74e876a594db
+          fetch_checked "$GF/carlito/Carlito-Italic.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Italic.ttf" 0b019225e58d702bfedcbd35c21696769f8ee115cb6343f84c2f240312450d1c
+          fetch_checked "$GF/carlito/Carlito-BoldItalic.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-BoldItalic.ttf" b32928186c119599e03ca6a1ffc680fdcb7fac95772f4b95d989cf6cd3861517
+          fetch_checked "$GF/carlito/OFL.txt" "$BUNDLE_DIR/licences/OFL-Carlito.txt" 58402f82a7c332a700294988fe7554fbb0a63a8d27ccc1ee3bbc640311990a00
+
+          fetch_checked "$GF/caladea/Caladea-Regular.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Regular.ttf" f1e899278b7b4491aba5b6a8253c4b04c050cc59b21865be5c37559a775153cd
+          fetch_checked "$GF/caladea/Caladea-Bold.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Bold.ttf" ae3cb2dcbc925809dd29d2a44e9802211cab66be541bacbfc9c08c74b27c3742
+          fetch_checked "$GF/caladea/Caladea-Italic.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Italic.ttf" 4359a8e24f748b6447b1ff6d7a174febe70961d29f8bb8634b56dacd740a3deb
+          fetch_checked "$GF/caladea/Caladea-BoldItalic.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-BoldItalic.ttf" ccabaa7b7e2fdf253d2b1a5fa699dd8a3df8d835a9eb285ad82631a677eb76c0
+          fetch_checked "$GF/caladea/OFL.txt" "$BUNDLE_DIR/licences/OFL-Caladea.txt" ccdab61d371d8c8683a128a92cd7d498dbdb1d37689f7cb21f1bf6b16658d213
+
+          fetch_checked "https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz" \
+            "$RUNNER_TEMP/liberation.tar.gz" 7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+
+          rm -rf "$RUNNER_TEMP/liberation-extract"
+          mkdir -p "$RUNNER_TEMP/liberation-extract"
+          tar -xzf "$RUNNER_TEMP/liberation.tar.gz" -C "$RUNNER_TEMP/liberation-extract"
+
+          for fam in Sans Serif Mono; do
+            for sty in Regular Bold Italic BoldItalic; do
+              cp "$RUNNER_TEMP/liberation-extract/liberation-fonts-ttf-2.1.5/Liberation${fam}-${sty}.ttf" "$BUNDLE_DIR/assets/docfonts/"
+            done
+          done
+
+          cp "$RUNNER_TEMP/liberation-extract/liberation-fonts-ttf-2.1.5/LICENSE" "$BUNDLE_DIR/licences/OFL-Liberation.txt"
+          cp "$UPSTREAM_DIR/assets/icons/LICENSE-lucide.txt" "$BUNDLE_DIR/licences/LICENSE-lucide.txt"
+          cp "$UPSTREAM_DIR/NOTICE" "$BUNDLE_DIR/licences/NOTICE-gridcraft.txt"
+          cp "$UPSTREAM_DIR/LICENSE-MIT" "$BUNDLE_DIR/licences/LICENSE-gridcraft-MIT.txt"
+          cp "$UPSTREAM_DIR/LICENSE-APACHE" "$BUNDLE_DIR/licences/LICENSE-gridcraft-APACHE.txt"
+
+          FONT_COUNT="$(find "$BUNDLE_DIR/assets/docfonts" -type f -name '*.ttf' | wc -l)"
+          LIC_COUNT="$(find "$BUNDLE_DIR/licences" -type f | wc -l)"
+
+          [ "$FONT_COUNT" -eq 20 ] || { echo "::error::Expected 20 TTF fonts, got $FONT_COUNT"; exit 1; }
+          [ "$LIC_COUNT" -eq 7 ] || { echo "::error::Expected 7 license/notice files, got $LIC_COUNT"; exit 1; }
+
+      - name: Generate target-filtered Rust SBOM & license report
+        env:
+          TARGET_ABIS: ${{ steps.validate.outputs.abis }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          UPSTREAM_DIR="$GITHUB_WORKSPACE/upstream-gridcraft"
+          mkdir -p "$BUNDLE_DIR/sbom"
+          cd "$UPSTREAM_DIR"
+
+          IFS=',' read -ra ABI_LIST <<< "$TARGET_ABIS"
+          for abi in "${ABI_LIST[@]}"; do
+            case "$abi" in
+              arm64-v8a)   triple="aarch64-linux-android" ;;
+              armeabi-v7a) triple="armv7-linux-androideabi" ;;
+              x86_64)      triple="x86_64-linux-android" ;;
+              *) echo "::error::Unknown ABI: $abi"; exit 1 ;;
+            esac
+
+            cargo metadata --locked --filter-platform "$triple" --format-version 1 \
+              > "$BUNDLE_DIR/sbom/cargo-metadata-${abi}.json"
+
+            cargo tree --locked -p gridcraft-android --target "$triple" -e no-dev,no-build,no-proc-macro --prefix none --format "{p}|||{l}" \
+              > "$BUNDLE_DIR/sbom/cargo-tree-runtime-${abi}.txt"
+          done
+
+          python3 - "$BUNDLE_DIR/sbom" <<'PY'
+          import json, pathlib, sys
+
+          sbom_dir = pathlib.Path(sys.argv[1])
+          meta_files = sorted(sbom_dir.glob("cargo-metadata-*.json"))
+          tree_files = sorted(sbom_dir.glob("cargo-tree-runtime-*.txt"))
+
+          runtime_keys = set()
+          for tf in tree_files:
+              for line in tf.read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if not line or "|||" not in line:
+                      continue
+                  pkg_part, _ = line.split("|||", 1)
+                  tokens = pkg_part.split()
+                  if len(tokens) >= 2 and tokens[1].startswith("v"):
+                      runtime_keys.add((tokens[0], tokens[1][1:]))
+
+          runtime_pkgs = {}
+          build_or_macro_pkgs = {}
+
+          for mf in meta_files:
+              data = json.loads(mf.read_text(encoding="utf-8"))
+              resolve = data.get("resolve", {})
+              pkg_by_id = {p["id"]: p for p in data.get("packages", [])}
+              nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+
+              root_id = next((pid for pid, p in pkg_by_id.items() if p["name"] == "gridcraft-android"), None)
+              bindgen_id = next((pid for pid, p in pkg_by_id.items() if p["name"] == "gridcraft-android-bindgen"), None)
+
+              seen_non_dev = set()
+              stack = [root_id] if root_id else []
+
+              while stack:
+                  cur = stack.pop()
+                  if cur in seen_non_dev or cur not in nodes:
+                      continue
+                  seen_non_dev.add(cur)
+
+                  for dep in nodes[cur].get("deps", []):
+                      dk = [k.get("kind") for k in dep.get("dep_kinds", [])]
+                      if dk and all(k == "dev" for k in dk):
+                          continue
+
+                      dep_pkg = pkg_by_id[dep["pkg"]]
+                      if dep_pkg["name"] == "uniffi_bindgen":
+                          continue
+
+                      stack.append(dep["pkg"])
+
+              for pid in seen_non_dev:
+                  p = pkg_by_id[pid]
+                  nv = (p["name"], p["version"])
+                  key = f"{p['name']}@{p['version']}"
+
+                  entry = {
+                      "name": p["name"],
+                      "version": p["version"],
+                      "license": p.get("license") or "UNSPECIFIED",
+                      "license_file": p.get("license_file"),
+                      "source": p.get("source") or "workspace",
+                  }
+
+                  is_proc_macro = any("proc-macro" in t.get("kind", []) for t in p.get("targets", []))
+
+                  if nv in runtime_keys and not is_proc_macro:
+                      runtime_pkgs[key] = entry
+                  else:
+                      build_or_macro_pkgs[key] = entry
+
+              if bindgen_id and bindgen_id in nodes:
+                  b_stack = [bindgen_id]
+                  b_seen = set()
+
+                  while b_stack:
+                      cur = b_stack.pop()
+                      if cur in b_seen or cur not in nodes:
+                          continue
+                      b_seen.add(cur)
+
+                      for dep in nodes[cur].get("deps", []):
+                          dk = [k.get("kind") for k in dep.get("dep_kinds", [])]
+                          if dk and all(k == "dev" for k in dk):
+                              continue
+                          b_stack.append(dep["pkg"])
+
+                  for pid in b_seen:
+                      p = pkg_by_id[pid]
+                      key = f"{p['name']}@{p['version']}"
+
+                      if key not in runtime_pkgs:
+                          build_or_macro_pkgs[key] = {
+                              "name": p["name"],
+                              "version": p["version"],
+                              "license": p.get("license") or "UNSPECIFIED",
+                              "license_file": p.get("license_file"),
+                              "source": p.get("source") or "workspace",
+                          }
+
+          def summarize(pkgs_dict):
+              summary = {}
+              for item in pkgs_dict.values():
+                  summary.setdefault(item["license"], []).append(f"{item['name']}@{item['version']}")
+              return {k: sorted(v) for k, v in sorted(summary.items())}
+
+          rt_summary = summarize(runtime_pkgs)
+          host_summary = summarize(build_or_macro_pkgs)
+
+          out_json = {
+              "android_runtime_count": len(runtime_pkgs),
+              "build_host_and_procmacro_count": len(build_or_macro_pkgs),
+              "android_runtime_licenses_summary": rt_summary,
+              "build_host_and_procmacro_licenses_summary": host_summary,
+              "android_runtime_packages": [runtime_pkgs[k] for k in sorted(runtime_pkgs)],
+              "build_host_and_procmacro_packages": [build_or_macro_pkgs[k] for k in sorted(build_or_macro_pkgs)],
+          }
+
+          (sbom_dir / "rust-android-runtime-sbom.json").write_text(
+              json.dumps(out_json, indent=2), encoding="utf-8"
+          )
+
+          lines = [
+              "# Rust SBOM & License Summary (`gridcraft-android`)",
+              "",
+              f"## 1. Android Runtime Crates Linked into `libgridcraft_android.so` ({len(runtime_pkgs)})",
+              "",
+          ]
+
+          for lic, items in sorted(rt_summary.items(), key=lambda x: (-len(x[1]), x[0])):
+              lines.append(f"- **{lic}** ({len(items)}): " + ", ".join(items))
+
+          lines += [
+              "",
+              f"## 2. Build-Host, Proc-Macro & `uniffi-bindgen` Tooling Crates ({len(build_or_macro_pkgs)})",
+              "",
+          ]
+
+          for lic, items in sorted(host_summary.items(), key=lambda x: (-len(x[1]), x[0])):
+              lines.append(f"- **{lic}** ({len(items)}): " + ", ".join(items))
+
+          (sbom_dir / "rust-android-runtime-licenses.md").write_text(
+              "\n".join(lines) + "\n", encoding="utf-8"
+          )
+
+          print(f"SBOM ready -> runtime={len(runtime_pkgs)}, build/host/macro={len(build_or_macro_pkgs)}")
+          PY
+
+      - name: Compute SHA-256 checksums and job summary
+        env:
+          TARGET_API: ${{ steps.validate.outputs.api_level }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
+          cd "$BUNDLE_DIR"
+
+          find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs -r sha256sum > SHA256SUMS.txt
+
+          {
+            echo "### Build Artifacts (API ${TARGET_API})"
+            echo '```text'
+            ls -lh jniLibs/*/libgridcraft_android.so
+            echo "---"
+            cat sbom/rust-android-runtime-licenses.md
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload NoteL GridCraft Native Bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notel-gridcraft-native-api${{ steps.validate.outputs.api_level }}
+          path: bundle/
+          if-no-files-found: error
