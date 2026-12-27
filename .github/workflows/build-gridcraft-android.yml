@@ -94,13 +94,15 @@ jobs:
               sys.exit(1)
 
           clean_abis = ",".join(parsed_abis)
+          abis_key = "-".join(parsed_abis)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"repo={repo}\n")
               out.write(f"commit={commit}\n")
               out.write(f"api_level={api_int}\n")
               out.write(f"abis={clean_abis}\n")
+              out.write(f"abis_key={abis_key}\n")
 
-          print(f"Validated inputs -> repo={repo}, commit={commit}, api_level={api_int}, abis={clean_abis}")
+          print(f"Validated inputs -> repo={repo}, commit={commit}, api_level={api_int}, abis={clean_abis}, abis_key={abis_key}")
           PY
 
       - name: Checkout GridCraft at pinned commit
@@ -145,7 +147,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             upstream-gridcraft/target/
-          key: ${{ runner.os }}-gridcraft-${{ steps.validate.outputs.commit }}-api${{ steps.validate.outputs.api_level }}-${{ steps.validate.outputs.abis }}
+          key: ${{ runner.os }}-gridcraft-${{ steps.validate.outputs.commit }}-api${{ steps.validate.outputs.api_level }}-${{ steps.validate.outputs.abis_key }}
           restore-keys: |
             ${{ runner.os }}-gridcraft-${{ steps.validate.outputs.commit }}-
 
