@@ -71,10 +71,9 @@ jobs:
           if not re.fullmatch(r"[0-9]{2}", api_raw):
               print(f"::error::Invalid android_api_level '{api_raw}'. Must be a 2-digit integer.", file=sys.stderr)
               sys.exit(1)
-
           api_int = int(api_raw)
-          if api_int != 24:
-              print("::error::This workflow is specifically configured for Android API 24.", file=sys.stderr)
+          if api_int < 21 or api_int > 37:
+              print(f"::error::android_api_level {api_int} out of supported range [21..37].", file=sys.stderr)
               sys.exit(1)
 
           allowed_abis = {"arm64-v8a", "armeabi-v7a", "x86_64"}
@@ -101,7 +100,6 @@ jobs:
               out.write(f"api_level={api_int}\n")
               out.write(f"abis={clean_abis}\n")
               out.write(f"abis_key={abis_key}\n")
-
           print(f"Validated inputs -> repo={repo}, commit={commit}, api_level={api_int}, abis={clean_abis}, abis_key={abis_key}")
           PY
 
@@ -157,23 +155,19 @@ jobs:
           if ! command -v cargo-ndk >/dev/null 2>&1 || ! cargo-ndk --version | grep -q "$CARGO_NDK_VERSION"; then
             cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked --force
           fi
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_ROOT" ]; then
             echo "::error::Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set."
             exit 1
           fi
-
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           (yes || true) | "$SDKMANAGER" "ndk;${NDK_VERSION}" >/dev/null
-
           NDK_PATH="$SDK_ROOT/ndk/${NDK_VERSION}"
           if [ ! -d "$NDK_PATH" ]; then
             echo "::error::Expected NDK directory not found at $NDK_PATH"
             exit 1
           fi
-
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
 
       - name: Build libgridcraft_android.so (Release)
@@ -184,20 +178,16 @@ jobs:
           set -euo pipefail
           BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
           mkdir -p "$BUNDLE_DIR/jniLibs"
-
           IFS=',' read -ra ABI_LIST <<< "$TARGET_ABIS"
           ABI_ARGS=()
           for abi in "${ABI_LIST[@]}"; do
             [ -n "$abi" ] && ABI_ARGS+=(-t "$abi")
           done
-
           cd "$GITHUB_WORKSPACE/upstream-gridcraft"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(pwd)=/gridcraft"$'\x1f'"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
-
           cargo ndk "${ABI_ARGS[@]}" --platform "$TARGET_API" \
             -o "$BUNDLE_DIR/jniLibs" build --release --locked -p gridcraft-android --lib
-
           find "$BUNDLE_DIR/jniLibs" -type f ! -name 'libgridcraft_android.so' -delete
 
           for abi in "${ABI_LIST[@]}"; do
@@ -216,7 +206,6 @@ jobs:
           set -euo pipefail
           BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
           READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name 'llvm-readelf' -type f | head -n 1)"
-
           if [ -z "$READELF" ]; then
             echo "::error::llvm-readelf not found inside $ANDROID_NDK_HOME"
             exit 1
@@ -237,9 +226,8 @@ jobs:
           FAILED=0
           for so in "$BUNDLE_DIR"/jniLibs/*/libgridcraft_android.so; do
             abi="$(basename "$(dirname "$so")")"
-            size_bytes="$(stat -c\%s "$so")"
-            UND_SYMS="$("$READELF" --dyn-syms -W "$so" \vert{} awk '{for(i=1;i<=NF;i++) if($i=="UND") {print $0; break}}' || true)"
-
+            size_bytes="$(stat -c%s "$so")"
+            UND_SYMS="$("$READELF" --dyn-syms -W "$so" | awk '{for(i=1;i<=NF;i++) if($i=="UND") {print $0; break}}' || true)"
             {
               echo "## ABI: \`$abi\` (${size_bytes} bytes)"
               echo "### ELF Header & Android API Note"
@@ -257,8 +245,8 @@ jobs:
               echo '```'
             } >> "$OUT_REPORT"
 
+            # Flag any @LIBC_* version tag newer than baseline @LIBC / @LIBC_N (API 24)
             NEWER_SYMS="$(printf '%s\n' "$UND_SYMS" \vert{} grep -E '@LIBC_' \vert{} grep -vE '@LIBC_N([[:space:]]\vert{}$)' || true)"
-
             if [ -n "$NEWER_SYMS" ]; then
               {
                 echo "**FAIL (Static Symbol Check):** Ditemukan tag simbol Bionic di atas API 24 (\`@LIBC_*\` selain \`@LIBC_N\`):"
@@ -270,7 +258,6 @@ jobs:
             else
               echo "**STATIC LINK CHECK OK:** Kompilasi dan linking NDK \`--platform ${TARGET_API}\` selesai tanpa simbol Bionic \`@LIBC_*\` di atas \`@LIBC_N\`. (Uji muat runtime di Android API ${TARGET_API} belum dilakukan oleh workflow ini.)" >> "$OUT_REPORT"
             fi
-
             echo "" >> "$OUT_REPORT"
           done
 
@@ -286,7 +273,6 @@ jobs:
           BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
           FIRST_SO="$(find "$BUNDLE_DIR/jniLibs" -name 'libgridcraft_android.so' | sort | head -n 1)"
           mkdir -p "$BUNDLE_DIR/kotlin-bindings"
-
           cd "$GITHUB_WORKSPACE/upstream-gridcraft"
           cargo run --locked -p gridcraft-android-bindgen -- \
             generate "$FIRST_SO" --language kotlin --out-dir "$BUNDLE_DIR/kotlin-bindings" --no-format
@@ -296,7 +282,6 @@ jobs:
             echo "::error::UniFFI bindgen produced no .kt files."
             exit 1
           fi
-
           echo "Generated $KT_COUNT Kotlin binding file(s):"
           find "$BUNDLE_DIR/kotlin-bindings" -type f -name '*.kt' -exec ls -lh {} +
 
@@ -318,31 +303,28 @@ jobs:
             echo "$expected$dest" | sha256sum -c -
           }
 
-          fetch_checked "$GF/carlito/Carlito-Regular.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Regular.ttf" f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595
-          fetch_checked "$GF/carlito/Carlito-Bold.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Bold.ttf" bb5d20f79b82599ec72983597437373a80f2d2085fa91fc144fd74e876a594db
-          fetch_checked "$GF/carlito/Carlito-Italic.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Italic.ttf" 0b019225e58d702bfedcbd35c21696769f8ee115cb6343f84c2f240312450d1c
+          fetch_checked "$GF/carlito/Carlito-Regular.ttf"    "$BUNDLE_DIR/assets/docfonts/Carlito-Regular.ttf"    f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595
+          fetch_checked "$GF/carlito/Carlito-Bold.ttf"       "$BUNDLE_DIR/assets/docfonts/Carlito-Bold.ttf"       bb5d20f79b82599ec72983597437373a80f2d2085fa91fc144fd74e876a594db
+          fetch_checked "$GF/carlito/Carlito-Italic.ttf"     "$BUNDLE_DIR/assets/docfonts/Carlito-Italic.ttf"     0b019225e58d702bfedcbd35c21696769f8ee115cb6343f84c2f240312450d1c
           fetch_checked "$GF/carlito/Carlito-BoldItalic.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-BoldItalic.ttf" b32928186c119599e03ca6a1ffc680fdcb7fac95772f4b95d989cf6cd3861517
-          fetch_checked "$GF/carlito/OFL.txt" "$BUNDLE_DIR/licences/OFL-Carlito.txt" 58402f82a7c332a700294988fe7554fbb0a63a8d27ccc1ee3bbc640311990a00
+          fetch_checked "$GF/carlito/OFL.txt"                "$BUNDLE_DIR/licences/OFL-Carlito.txt"               58402f82a7c332a700294988fe7554fbb0a63a8d27ccc1ee3bbc640311990a00
 
-          fetch_checked "$GF/caladea/Caladea-Regular.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Regular.ttf" f1e899278b7b4491aba5b6a8253c4b04c050cc59b21865be5c37559a775153cd
-          fetch_checked "$GF/caladea/Caladea-Bold.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Bold.ttf" ae3cb2dcbc925809dd29d2a44e9802211cab66be541bacbfc9c08c74b27c3742
-          fetch_checked "$GF/caladea/Caladea-Italic.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-Italic.ttf" 4359a8e24f748b6447b1ff6d7a174febe70961d29f8bb8634b56dacd740a3deb
+          fetch_checked "$GF/caladea/Caladea-Regular.ttf"    "$BUNDLE_DIR/assets/docfonts/Caladea-Regular.ttf"    f1e899278b7b4491aba5b6a8253c4b04c050cc59b21865be5c37559a775153cd
+          fetch_checked "$GF/caladea/Caladea-Bold.ttf"       "$BUNDLE_DIR/assets/docfonts/Caladea-Bold.ttf"       ae3cb2dcbc925809dd29d2a44e9802211cab66be541bacbfc9c08c74b27c3742
+          fetch_checked "$GF/caladea/Caladea-Italic.ttf"     "$BUNDLE_DIR/assets/docfonts/Caladea-Italic.ttf"     4359a8e24f748b6447b1ff6d7a174febe70961d29f8bb8634b56dacd740a3deb
           fetch_checked "$GF/caladea/Caladea-BoldItalic.ttf" "$BUNDLE_DIR/assets/docfonts/Caladea-BoldItalic.ttf" ccabaa7b7e2fdf253d2b1a5fa699dd8a3df8d835a9eb285ad82631a677eb76c0
-          fetch_checked "$GF/caladea/OFL.txt" "$BUNDLE_DIR/licences/OFL-Caladea.txt" ccdab61d371d8c8683a128a92cd7d498dbdb1d37689f7cb21f1bf6b16658d213
+          fetch_checked "$GF/caladea/OFL.txt"                "$BUNDLE_DIR/licences/OFL-Caladea.txt"               ccdab61d371d8c8683a128a92cd7d498dbdb1d37689f7cb21f1bf6b16658d213
 
           fetch_checked "https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz" \
             "$RUNNER_TEMP/liberation.tar.gz" 7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
-
           rm -rf "$RUNNER_TEMP/liberation-extract"
           mkdir -p "$RUNNER_TEMP/liberation-extract"
           tar -xzf "$RUNNER_TEMP/liberation.tar.gz" -C "$RUNNER_TEMP/liberation-extract"
-
           for fam in Sans Serif Mono; do
             for sty in Regular Bold Italic BoldItalic; do
               cp "$RUNNER_TEMP/liberation-extract/liberation-fonts-ttf-2.1.5/Liberation${fam}-${sty}.ttf" "$BUNDLE_DIR/assets/docfonts/"
             done
           done
-
           cp "$RUNNER_TEMP/liberation-extract/liberation-fonts-ttf-2.1.5/LICENSE" "$BUNDLE_DIR/licences/OFL-Liberation.txt"
           cp "$UPSTREAM_DIR/assets/icons/LICENSE-lucide.txt" "$BUNDLE_DIR/licences/LICENSE-lucide.txt"
           cp "$UPSTREAM_DIR/NOTICE" "$BUNDLE_DIR/licences/NOTICE-gridcraft.txt"
@@ -351,7 +333,6 @@ jobs:
 
           FONT_COUNT="$(find "$BUNDLE_DIR/assets/docfonts" -type f -name '*.ttf' | wc -l)"
           LIC_COUNT="$(find "$BUNDLE_DIR/licences" -type f | wc -l)"
-
           [ "$FONT_COUNT" -eq 20 ] || { echo "::error::Expected 20 TTF fonts, got $FONT_COUNT"; exit 1; }
           [ "$LIC_COUNT" -eq 7 ] || { echo "::error::Expected 7 license/notice files, got $LIC_COUNT"; exit 1; }
 
@@ -373,10 +354,8 @@ jobs:
               x86_64)      triple="x86_64-linux-android" ;;
               *) echo "::error::Unknown ABI: $abi"; exit 1 ;;
             esac
-
             cargo metadata --locked --filter-platform "$triple" --format-version 1 \
               > "$BUNDLE_DIR/sbom/cargo-metadata-${abi}.json"
-
             cargo tree --locked -p gridcraft-android --target "$triple" -e no-dev,no-build,no-proc-macro --prefix none --format "{p}|||{l}" \
               > "$BUNDLE_DIR/sbom/cargo-tree-runtime-${abi}.txt"
           done
@@ -388,6 +367,7 @@ jobs:
           meta_files = sorted(sbom_dir.glob("cargo-metadata-*.json"))
           tree_files = sorted(sbom_dir.glob("cargo-tree-runtime-*.txt"))
 
+          # 1. Authoritative target runtime crates from `cargo tree -e no-dev,no-build,no-proc-macro`
           runtime_keys = set()
           for tf in tree_files:
               for line in tf.read_text(encoding="utf-8").splitlines():
@@ -399,6 +379,7 @@ jobs:
                   if len(tokens) >= 2 and tokens[1].startswith("v"):
                       runtime_keys.add((tokens[0], tokens[1][1:]))
 
+          # 2. Full metadata classification: runtime vs proc-macro/build-host vs dev-excluded
           runtime_pkgs = {}
           build_or_macro_pkgs = {}
 
@@ -411,31 +392,28 @@ jobs:
               root_id = next((pid for pid, p in pkg_by_id.items() if p["name"] == "gridcraft-android"), None)
               bindgen_id = next((pid for pid, p in pkg_by_id.items() if p["name"] == "gridcraft-android-bindgen"), None)
 
+              # Walk non-dev dependencies from gridcraft-android (skipping uniffi_bindgen workspace unification)
               seen_non_dev = set()
               stack = [root_id] if root_id else []
-
               while stack:
                   cur = stack.pop()
                   if cur in seen_non_dev or cur not in nodes:
                       continue
                   seen_non_dev.add(cur)
-
                   for dep in nodes[cur].get("deps", []):
                       dk = [k.get("kind") for k in dep.get("dep_kinds", [])]
                       if dk and all(k == "dev" for k in dk):
                           continue
-
                       dep_pkg = pkg_by_id[dep["pkg"]]
+                      # Avoid counting uniffi_bindgen host CLI crate if unified via workspace
                       if dep_pkg["name"] == "uniffi_bindgen":
                           continue
-
                       stack.append(dep["pkg"])
 
               for pid in seen_non_dev:
                   p = pkg_by_id[pid]
                   nv = (p["name"], p["version"])
                   key = f"{p['name']}@{p['version']}"
-
                   entry = {
                       "name": p["name"],
                       "version": p["version"],
@@ -443,34 +421,29 @@ jobs:
                       "license_file": p.get("license_file"),
                       "source": p.get("source") or "workspace",
                   }
-
                   is_proc_macro = any("proc-macro" in t.get("kind", []) for t in p.get("targets", []))
-
                   if nv in runtime_keys and not is_proc_macro:
                       runtime_pkgs[key] = entry
                   else:
                       build_or_macro_pkgs[key] = entry
 
+              # Also record host bindgen tool crates separately
               if bindgen_id and bindgen_id in nodes:
                   b_stack = [bindgen_id]
                   b_seen = set()
-
                   while b_stack:
                       cur = b_stack.pop()
                       if cur in b_seen or cur not in nodes:
                           continue
                       b_seen.add(cur)
-
                       for dep in nodes[cur].get("deps", []):
                           dk = [k.get("kind") for k in dep.get("dep_kinds", [])]
                           if dk and all(k == "dev" for k in dk):
                               continue
                           b_stack.append(dep["pkg"])
-
                   for pid in b_seen:
                       p = pkg_by_id[pid]
                       key = f"{p['name']}@{p['version']}"
-
                       if key not in runtime_pkgs:
                           build_or_macro_pkgs[key] = {
                               "name": p["name"],
@@ -481,10 +454,10 @@ jobs:
                           }
 
           def summarize(pkgs_dict):
-              summary = {}
+              s = {}
               for item in pkgs_dict.values():
-                  summary.setdefault(item["license"], []).append(f"{item['name']}@{item['version']}")
-              return {k: sorted(v) for k, v in sorted(summary.items())}
+                  s.setdefault(item["license"], []).append(f"{item['name']}@{item['version']}")
+              return {k: sorted(v) for k, v in sorted(s.items())}
 
           rt_summary = summarize(runtime_pkgs)
           host_summary = summarize(build_or_macro_pkgs)
@@ -497,10 +470,7 @@ jobs:
               "android_runtime_packages": [runtime_pkgs[k] for k in sorted(runtime_pkgs)],
               "build_host_and_procmacro_packages": [build_or_macro_pkgs[k] for k in sorted(build_or_macro_pkgs)],
           }
-
-          (sbom_dir / "rust-android-runtime-sbom.json").write_text(
-              json.dumps(out_json, indent=2), encoding="utf-8"
-          )
+          (sbom_dir / "rust-android-runtime-sbom.json").write_text(json.dumps(out_json, indent=2), encoding="utf-8")
 
           lines = [
               "# Rust SBOM & License Summary (`gridcraft-android`)",
@@ -508,23 +478,16 @@ jobs:
               f"## 1. Android Runtime Crates Linked into `libgridcraft_android.so` ({len(runtime_pkgs)})",
               "",
           ]
-
           for lic, items in sorted(rt_summary.items(), key=lambda x: (-len(x[1]), x[0])):
               lines.append(f"- **{lic}** ({len(items)}): " + ", ".join(items))
-
           lines += [
               "",
               f"## 2. Build-Host, Proc-Macro & `uniffi-bindgen` Tooling Crates ({len(build_or_macro_pkgs)})",
               "",
           ]
-
           for lic, items in sorted(host_summary.items(), key=lambda x: (-len(x[1]), x[0])):
               lines.append(f"- **{lic}** ({len(items)}): " + ", ".join(items))
-
-          (sbom_dir / "rust-android-runtime-licenses.md").write_text(
-              "\n".join(lines) + "\n", encoding="utf-8"
-          )
-
+          (sbom_dir / "rust-android-runtime-licenses.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
           print(f"SBOM ready -> runtime={len(runtime_pkgs)}, build/host/macro={len(build_or_macro_pkgs)}")
           PY
 
@@ -535,9 +498,7 @@ jobs:
           set -euo pipefail
           BUNDLE_DIR="$GITHUB_WORKSPACE/bundle"
           cd "$BUNDLE_DIR"
-
           find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs -r sha256sum > SHA256SUMS.txt
-
           {
             echo "### Build Artifacts (API ${TARGET_API})"
             echo '```text'
