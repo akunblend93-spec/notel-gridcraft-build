@@ -46,10 +46,10 @@ jobs:
       - name: Validate workflow inputs
         id: validate
         env:
-          INPUT_REPO: ${{ inputs.gridcraft_repo }}
-          INPUT_COMMIT: ${{ inputs.gridcraft_commit }}
-          INPUT_API: ${{ inputs.android_api_level }}
-          INPUT_ABIS: ${{ inputs.abis }}
+          INPUT_REPO: ${{ inputs.gridcraft_repo || 'https://github.com/bearcraft-studios/gridcraft-android.git' }}
+          INPUT_COMMIT: ${{ inputs.gridcraft_commit || '72d5bfc0729d0966e9bd966c2eabaa0312eea3ff' }}
+          INPUT_API: ${{ inputs.android_api_level || '24' }}
+          INPUT_ABIS: ${{ inputs.abis || 'arm64-v8a,armeabi-v7a,x86_64' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -235,8 +235,8 @@ jobs:
           FAILED=0
           for so in "$BUNDLE_DIR"/jniLibs/*/libgridcraft_android.so; do
             abi="$(basename "$(dirname "$so")")"
-            size_bytes="$(stat -c%s "$so")"
-            UND_SYMS="$("$READELF" --dyn-syms -W "$so" | awk '{for(i=1;i<=NF;i++) if($i=="UND") {print $0; break}}' || true)"
+            size_bytes="$(stat -c\%s "$so")"
+            UND_SYMS="$("$READELF" --dyn-syms -W "$so" \vert{} awk '{for(i=1;i<=NF;i++) if($i=="UND") {print $0; break}}' || true)"
 
             {
               echo "## ABI: \`$abi\` (${size_bytes} bytes)"
@@ -255,7 +255,7 @@ jobs:
               echo '```'
             } >> "$OUT_REPORT"
 
-            NEWER_SYMS="$(printf '%s\n' "$UND_SYMS" | grep -E '@LIBC_' | grep -vE '@LIBC_N([[:space:]]|$)' || true)"
+            NEWER_SYMS="$(printf '%s\n' "$UND_SYMS" \vert{} grep -E '@LIBC_' \vert{} grep -vE '@LIBC_N([[:space:]]\vert{}$)' || true)"
 
             if [ -n "$NEWER_SYMS" ]; then
               {
@@ -313,7 +313,7 @@ jobs:
           fetch_checked() {
             local url="$1" dest="$2" expected="$3"
             curl -fsSL "$url" -o "$dest"
-            echo "$expected  $dest" | sha256sum -c -
+            echo "$expected$dest" | sha256sum -c -
           }
 
           fetch_checked "$GF/carlito/Carlito-Regular.ttf" "$BUNDLE_DIR/assets/docfonts/Carlito-Regular.ttf" f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595
