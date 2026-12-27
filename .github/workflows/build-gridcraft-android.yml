@@ -1,6 +1,8 @@
 name: Build GridCraft Native Engine for NoteL (API 24 Verification)
 
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
     inputs:
       gridcraft_repo:
